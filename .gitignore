@@ -1,3 +1,7 @@
 bpcp
 test_file.txt
 recv_test_file.txt
+logs/
+*.log
+big_file.bin
+recv_*

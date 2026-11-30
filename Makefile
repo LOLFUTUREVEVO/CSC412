@@ -1,7 +1,7 @@
-all: CSC412_Final_Proj
+all: bpcp
 
-CSC412_Final_Proj: Blast_Protocol_Main.c
-	gcc Blast_Protocol_Main.c -o bpcp
+bpcp: Blast_Protocol_Main.c garbler.c garbler.h
+	gcc -Wall -pthread Blast_Protocol_Main.c garbler.c -o bpcp
 
 clean:
-	rm -f bpcp
+	rm -f bpcp recv_*

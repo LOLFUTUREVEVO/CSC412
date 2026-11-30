@@ -11,32 +11,41 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <pthread.h> // for disk reader & writer threads
+#include "garbler.h" // Packet loss simulator (garbler.c)
 
 #define MAX_RECORDS_PER_PKT 16
 #define MAX_SEGMENTS 16 // Max distinct (st_rec, end_rect) segments per packet
 #define MAX_RECORD_SIZE 1024
 #define DEFAULT_BLAST_SIZE 200 // Default M (200 - 10000 records per blast)
 #define MAX_BLAST_SIZE 10000
+#define MIN_BLAST_SIZE 200 // Lowest M the Receiver will agree on
 #define MAX_MISS_RANGES 500 // Max missing intervals per REC_MISS packet
 
 #define TIMEOUT_MS 500 // How long sender waits for reply before resending
 #define MAX_TIMEOUTS 20 // How many back to back timeouts it before the sender gives up
-#define RECV_IDLE_MS 15000 // How long the sender can be silent before the reciever gives up
-#define LINGER_MS 3000 // How long the reciever stays after the last blast
+#define RECV_IDLE_MS 15000 // How long the sender can be silent before the Receiver gives up
+#define LINGER_MS 3000 // How long the Receiver stays after the last blast
 #define RCVBUF_BYTES (4 * 1024 * 1024) // Big socket buffer so blasts aren't dropped by the OS
 
-// Local testing & compiling using: gcc -DSIM_LOSS_PCT=20 ...
-// Every packet the sender & reciever reads is dropped with that probability 
-// TO:DO- Add actual garbler module
+// Packet loss is simulated by garbler.c, run both ends with -l <loss %>
+// Every packet the sender & Receiver reads is dropped with that probability
+
 typedef enum {
     UNDEFINED = 0,
-    RECIEVER,
+    Receiver,
     SENDER
 } ProtocolEnd;
 
 typedef struct {
     ProtocolEnd userType;
     int headerSize;
+    const char *ip; // Receiver IP (sender only)
+    const char *file; // File to send (sender only)
+    int blastSize; // Sender asks for M (this is the most M the receiver can buffer)
+    double lossPct; // % Garbler loss
+    int timeoutMs; // Sender timeout
+    int verbose; // 1 = print every packet
 } UserConfig;
 
 typedef void (*CommandFunc) (UserConfig *arg1, const char* arg2);
@@ -51,9 +60,9 @@ typedef struct {
 
 void setUtype (UserConfig* c, const char* ut_string){
 	ProtocolEnd u_type;
-	if(strcmp(ut_string, "RECIEVER") == 0) {
-		u_type = RECIEVER;
-	} else {
+	if(strcmp(ut_string, "Receiver") == 0 || strcmp(ut_string, "RECEIVER") == 0 || strcmp(ut_string, "RECIEVER") == 0) {
+        u_type = Receiver;
+    } else {
 		u_type = SENDER;
 	}
 	c->userType = u_type;
@@ -66,11 +75,42 @@ void setHsize (UserConfig* c, const char* hs_string) {
 	return;
 }
 
+void setIp (UserConfig* c, const char* arg) {
+	c->ip = arg;
+}
+
+void setFile (UserConfig* c, const char* arg) {
+	c->file = arg;
+}
+
+void setMsize (UserConfig* c, const char* arg) {
+	c->blastSize = atoi(arg);
+}
+
+void setLoss (UserConfig* c, const char* arg) {
+	c->lossPct = atof(arg);
+}
+
+void setTimeout (UserConfig* c, const char* arg) {
+	c->timeoutMs = atoi(arg);
+}
+
+void setVerbose (UserConfig* c, const char* arg) {
+	c->verbose = atoi(arg);
+}
+
 static const CommandEntry commands[] ={
 	{"-t", setUtype},
 	{"-type", setUtype},
 	{"-s", setHsize},
-	{"-size", setHsize}
+	{"-size", setHsize},
+	{"-ip", setIp},
+	{"-f", setFile},
+	{"-file", setFile},
+	{"-m", setMsize},
+	{"-l", setLoss},
+	{"-to", setTimeout},
+	{"-v", setVerbose}
 };
 
 
@@ -86,8 +126,9 @@ typedef struct { // Packet sent by SENDER (initiates the transfer)
     char filename[256];
 } FILE_HDR;
 
-typedef struct { // Packet sent by RECIEVER (are they ready to recieve?)
+typedef struct { // Packet sent by Receiver (are they ready to recieve?)
     int status; // 1 = all good, 0 = error
+    int blastSize; // M the Receiver agreed to
 } FILE_HDR_ACK;
 
 typedef enum { // Packet types and structs (for Phase 2)
@@ -121,7 +162,7 @@ typedef struct {
     RecRange missing[MAX_MISS_RANGES];
 } REC_MISS;
 
-typedef struct { // Sender counters for throughput & loss graphs (TO-DO: need to add graphs later)
+typedef struct { // Sender counters for throughput & loss graphs (see run_sweep.sh / plot_results.py)
     long dataPkts;
     long retxPkts;
     long isOverPkts;
@@ -140,24 +181,30 @@ static bool wasTimeout(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-static bool simDrop(void) {
-#ifdef SIM_LOSS_PCT
-    return (rand() % 100) < SIM_LOSS_PCT;
-#else
-    return false;
-#endif
-}
-
 static double nowMs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
+static int verbose = 0; 
+
+static void printRanges(const RecRange *r, int n) {
+    printf("{");
+    for (int i = 0; i < n; i++) {
+        printf("%s(%d,%d)", i ? "," : "", r[i].st_rec, r[i].end_rec);
+    }
+    printf("}\n");
+}
+
 // Send current DATA_PKT
 static void flushDataPkt(int sockfd, const struct sockaddr_in *dst, DATA_PKT *pkt,
                          int recsInPkt, int blockSize, bool isRetx, SendStats *st) {
     size_t len = offsetof(DATA_PKT, payload) + (size_t)recsInPkt * blockSize;
+    if (verbose) {
+        printf("  send %sDATA_PKT ", isRetx ? "(retx) " : "");
+        printRanges(pkt->segments, pkt->numSegments);
+    }
     sendto(sockfd, pkt, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
     st->dataPkts++;
     if (isRetx) {
@@ -205,7 +252,118 @@ static void sendRanges(int sockfd, const struct sockaddr_in *dst, const char *bl
 static void sendRecMiss(int sockfd, const struct sockaddr_in *dst, socklen_t dstLen,
                         const REC_MISS *rm) {
     size_t len = offsetof(REC_MISS, missing) + (size_t)rm->numRanges * sizeof(RecRange);
+    if (verbose) {
+        printf("  send REC_MISS(%d) ", rm->M_st);
+        printRanges(rm->missing, rm->numRanges);
+    }
     sendto(sockfd, rm, len, 0, (const struct sockaddr *)dst, dstLen);
+}
+
+// ASYNC DISK I/O
+#define READ_CHUNK_RECS 8 // Reader thread gives 8 records to the sender at one time
+
+typedef struct {
+    char *buf;
+    int blastNo; 
+    int avail; // Which records were already read from disk
+    bool isFree; // true = reader may start filling it
+} ReadSlot;
+
+typedef struct {
+    FILE *f;
+    int blockSize;
+    int M;
+    int totalRecords;
+} ReaderArgs;
+
+static ReadSlot slots[2];
+static pthread_mutex_t rmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rcv = PTHREAD_COND_INITIALIZER;
+static bool readerStop = false;
+
+static void *readerThread(void *arg) {
+    ReaderArgs *a = (ReaderArgs *)arg;
+    int nBlasts = (a->totalRecords + a->M - 1) / a->M;
+    for (int b = 0; b < nBlasts; b++) {
+        ReadSlot *s = &slots[b % 2];
+        pthread_mutex_lock(&rmx);
+        while (!s->isFree && !readerStop) {
+            pthread_cond_wait(&rcv, &rmx);
+        }
+        if (readerStop) {
+            pthread_mutex_unlock(&rmx);
+            return NULL;
+        }
+        s->isFree = false;
+        pthread_mutex_unlock(&rmx);
+
+        memset(s->buf, 0, (size_t)a->M * a->blockSize); // Pad last records with 0s
+        int recs = a->totalRecords - b * a->M;
+        if (recs > a->M) {
+            recs = a->M;
+        }
+        pthread_mutex_lock(&rmx);
+        s->blastNo = b;
+        s->avail = 0;
+        pthread_cond_broadcast(&rcv);
+        pthread_mutex_unlock(&rmx);
+
+        int got = 0;
+        while (got < recs) {
+            int n = recs - got;
+            if (n > READ_CHUNK_RECS) {
+                n = READ_CHUNK_RECS;
+            }
+            fread(s->buf + (size_t)got * a->blockSize, 1, (size_t)n * a->blockSize, a->f);
+            got += n;
+            pthread_mutex_lock(&rmx);
+            s->avail = got; // Let the sender know the records can be sent
+            pthread_cond_broadcast(&rcv);
+            pthread_mutex_unlock(&rmx);
+        }
+    }
+    return NULL;
+}
+
+#define WB_FREE 0 // Main thread
+#define WB_PENDING 1 // Blast finished? now writer thread takes over
+
+typedef struct {
+    char *buf;
+    long bytes; // How many bytes of blast goes to file 
+    int state;
+} WriteBuf;
+
+static WriteBuf wbufs[2];
+static pthread_mutex_t wmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wcv = PTHREAD_COND_INITIALIZER;
+static bool writerDone = false;
+static long blastsWritten = 0;
+
+static void *writerThread(void *arg) {
+    FILE *f = (FILE *)arg;
+    int i = 0; // Alternate blasts between two buffers to make sure they are in order
+    while (true) {
+        pthread_mutex_lock(&wmx);
+        while (wbufs[i].state != WB_PENDING && !writerDone) {
+            pthread_cond_wait(&wcv, &wmx);
+        }
+        if (wbufs[i].state != WB_PENDING) { 
+            pthread_mutex_unlock(&wmx);
+            break;
+        }
+        pthread_mutex_unlock(&wmx);
+
+        fwrite(wbufs[i].buf, 1, (size_t)wbufs[i].bytes, f);
+
+        pthread_mutex_lock(&wmx);
+        wbufs[i].state = WB_FREE;
+        blastsWritten++;
+        pthread_cond_broadcast(&wcv);
+        pthread_mutex_unlock(&wmx);
+        i ^= 1;
+    }
+    return NULL;
 }
 
 // Selection of header size is essential, and needs to be the same between both users.
@@ -214,16 +372,17 @@ int main(int argc, char** argv) {
 
     setupApp(argv, argc, &conf);
 
-#ifdef SIM_LOSS_PCT
-    srand((unsigned)getpid() ^ (unsigned)time(NULL));
-    printf("*** Simulated packet loss ON: %d%% ***\n", SIM_LOSS_PCT);
-#endif
+    verbose = conf.verbose;
+    garbler_init(conf.lossPct, conf.verbose);
+    if (conf.lossPct > 0) {
+        printf("*** Simulated packet loss ON: %.1f%% ***\n", conf.lossPct);
+    }
 
     printf("Header Size: %d\n", conf.headerSize);
     printf("Setup Complete - BLAST Protocol initializing...\n\n");
 
-    if(conf.userType == RECIEVER) {
-        printf("User Type: RECIEVER\n");
+    if(conf.userType == Receiver) {
+        printf("User Type: Receiver\n");
         int sockfd = socket(AF_INET, SOCK_DGRAM, 0); // Create UDP socket
         if (sockfd < 0) {
             perror("Socket creation failed");
@@ -237,7 +396,7 @@ int main(int argc, char** argv) {
         memset(&receiver_addr, 0, sizeof(receiver_addr));
         memset(&sender_addr, 0, sizeof(sender_addr));
 
-        receiver_addr.sin_family = AF_INET; // Reciever's Address listens on port 8080
+        receiver_addr.sin_family = AF_INET; // Receiver's Address listens on port 8080
         receiver_addr.sin_port = htons(8080);
         receiver_addr.sin_addr.s_addr = INADDR_ANY; // Use any available network interface
 
@@ -250,7 +409,10 @@ int main(int argc, char** argv) {
         socklen_t len = sizeof(sender_addr);
         printf("Listening on port 8080 for FILE_HDR...\n");
 
-        ssize_t hn = recvfrom(sockfd, &header, sizeof(header), 0, (struct sockaddr *)&sender_addr, &len); // Block & Wait (sender's set up packet)
+        ssize_t hn;
+        do { // Block & Wait (sender's set up packet), garbled FILE_HDRs are ignored (sender will resend)
+            hn = recvfrom(sockfd, &header, sizeof(header), 0, (struct sockaddr *)&sender_addr, &len);
+        } while (hn == (ssize_t)sizeof(header) && garbler_drop());
         if (hn != (ssize_t)sizeof(header)) {
             fprintf(stderr, "Bad FILE_HDR (got %zd bytes)\n", hn);
             close(sockfd);
@@ -266,11 +428,25 @@ int main(int argc, char** argv) {
 
         bool hdrOk = header.fileSize > 0 &&
                      header.blockSize > 0 && header.blockSize <= MAX_RECORD_SIZE &&
-                     header.blastSize > 0 && header.blastSize <= MAX_BLAST_SIZE &&
+                     header.blastSize > 0 &&
                      header.filename[0] != '\0' && strchr(header.filename, '/') == NULL;
+
+        // Negotiate M: <= -m, between 200-10000
+        int agreedM = header.blastSize;
+        if (agreedM > conf.blastSize) {
+            agreedM = conf.blastSize;
+        }
+        if (agreedM < MIN_BLAST_SIZE) {
+            agreedM = MIN_BLAST_SIZE;
+        }
+        if (agreedM > MAX_BLAST_SIZE) {
+            agreedM = MAX_BLAST_SIZE;
+        }
+        printf("  -> Agreed Blast Size (M): %d records\n", agreedM);
 
         FILE_HDR_ACK ack; // Send ACK to sender (1 is all good!)
         ack.status = hdrOk ? 1 : 0;
+        ack.blastSize = hdrOk ? agreedM : 0;
 
         printf("Sending FILE_HDR_ACK back to sender...\n");
         sendto(sockfd, &ack, sizeof(ack), 0, (const struct sockaddr *)&sender_addr, len);
@@ -294,22 +470,29 @@ int main(int argc, char** argv) {
         }
 
         int blockSize = header.blockSize;
-        int M = header.blastSize;
+        int M = agreedM;
         int totalRecords = (header.fileSize + blockSize - 1) / blockSize;
-        char *blastBuf = malloc((size_t)M * blockSize);
-        bool *received = calloc(M, sizeof(bool));
-        if (!blastBuf || !received) {
+        char *blastBufs[2] = { malloc((size_t)M * blockSize), malloc((size_t)M * blockSize) }; // one buffer fills from network, other writes to disk
+        bool *receivedSets[2] = { calloc(M, sizeof(bool)), calloc(M, sizeof(bool)) };
+        if (!blastBufs[0] || !blastBufs[1] || !receivedSets[0] || !receivedSets[1]) {
             perror("Receiver buffer allocation failed");
             fclose(outFile);
             close(sockfd);
             exit(EXIT_FAILURE);
         }
+        char *blastBuf = blastBufs[0]; 
+        bool *received = receivedSets[0];
+        int cur = 0;
+        wbufs[0].buf = blastBufs[0];
+        wbufs[1].buf = blastBufs[1];
+        pthread_t writer;
+        pthread_create(&writer, NULL, writerThread, outFile);
         printf("Phase 2 Receiver ready: expecting %d total records into '%s'.\n", totalRecords, outFilename);
 
         // Phase 2: Receive blasts
         int curSt = 1;
         int curFin = (M < totalRecords) ? M : totalRecords;
-        bool lingering = false; // true when every blast is on disk (TO-DO: Phase 3, duplicate IS_BLAST_OVER?)
+        bool lingering = false; // true when every blast is on disk (stays up to answer duplicate IS_BLAST_OVER)
         bool complete = false;
         long dataPktsRecv = 0, missReplies = 0;
 
@@ -336,15 +519,16 @@ int main(int argc, char** argv) {
                 break;
             }
 
+            if (garbler_drop()) {
+                continue;
+            }
+
             if (n == (ssize_t)sizeof(FILE_HDR)) { // Sender never got our FILE_HDR_ACK and resent the header
-                FILE_HDR_ACK again = { 1 };
+                FILE_HDR_ACK again = { 1, M };
                 sendto(sockfd, &again, sizeof(again), 0, (const struct sockaddr *)&sender_addr, len);
                 continue;
             }
 
-            if (simDrop()) {
-                continue;
-            }
             if (n < (ssize_t)sizeof(PacketType)) {
                 continue;
             }
@@ -384,6 +568,10 @@ int main(int argc, char** argv) {
                         off += blockSize;
                     }
                 }
+                if (verbose) {
+                    printf("  recv DATA_PKT ");
+                    printRanges(rx.data.segments, ns);
+                }
                 dataPktsRecv++;
             }
             else if (rx.data.type == PKT_IS_BLAST_OVER) {
@@ -391,6 +579,9 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 int qSt = rx.over.M_st;
+                if (verbose) {
+                    printf("  recv IS_BLAST_OVER(%d,%d)\n", qSt, rx.over.M_fin);
+                }
 
                 REC_MISS rm;
                 memset(&rm, 0, offsetof(REC_MISS, missing));
@@ -426,11 +617,23 @@ int main(int argc, char** argv) {
                         long endByte = (long)curFin * blockSize;
                         if (endByte > header.fileSize) {
                             endByte = header.fileSize;
-                        }
-                        fwrite(blastBuf, 1, (size_t)(endByte - startByte), outFile);
+                        } 
+                        pthread_mutex_lock(&wmx); // Writer thread takes over
+                        wbufs[cur].bytes = endByte - startByte;
+                        wbufs[cur].state = WB_PENDING;
+                        pthread_cond_broadcast(&wcv);
+                        pthread_mutex_unlock(&wmx);
                         printf("Blast complete: records %d to %d written to disk.\n", curSt, curFin);
 
                         memset(received, 0, (size_t)M * sizeof(bool));
+                        cur ^= 1; // Switch to other buffer (wait if needed)
+                        pthread_mutex_lock(&wmx);
+                        while (wbufs[cur].state != WB_FREE) {
+                            pthread_cond_wait(&wcv, &wmx);
+                        }
+                        pthread_mutex_unlock(&wmx);
+                        blastBuf = blastBufs[cur];
+                        received = receivedSets[cur];
                         curSt = curFin + 1;
                         if (curSt > totalRecords) { // Last blast!
                             lingering = true;
@@ -453,9 +656,21 @@ int main(int argc, char** argv) {
             printf("Phase 2 Receiver finished: %d records received (%ld DATA_PKTs, %ld REC_MISS replies).\n",
                    totalRecords, dataPktsRecv, missReplies);
         }
+        long gSeen, gDropped;
+        garbler_stats(&gSeen, &gDropped);
+        printf("Receiver garbler: %ld packets arrived, %ld dropped\n", gSeen, gDropped);
 
-        free(blastBuf);
-        free(received);
+        pthread_mutex_lock(&wmx); // Let the writer thread finish what is queued, then stop it
+        writerDone = true;
+        pthread_cond_broadcast(&wcv);
+        pthread_mutex_unlock(&wmx);
+        pthread_join(writer, NULL);
+        printf("Disk writer thread finished: %ld blasts written to disk.\n", blastsWritten);
+
+        free(blastBufs[0]);
+        free(blastBufs[1]);
+        free(receivedSets[0]);
+        free(receivedSets[1]);
         fclose(outFile);
 
         close(sockfd);
@@ -472,13 +687,13 @@ int main(int argc, char** argv) {
             exit(EXIT_FAILURE);
         }
 
-        struct sockaddr_in receiver_addr; // Configure Reciever's Address
+        struct sockaddr_in receiver_addr; // Configure Receiver's Address
         memset(&receiver_addr, 0, sizeof(receiver_addr));
         receiver_addr.sin_family = AF_INET;
         receiver_addr.sin_port = htons(8080); // Port 8080***
-        receiver_addr.sin_addr.s_addr = inet_addr("127.0.0.1"); // Used localhoust to test ***
+        receiver_addr.sin_addr.s_addr = inet_addr(conf.ip); // Used localhoust to test ***
 
-        const char *filename = "test_file.txt"; // Open file & calculate size
+        const char *filename = conf.file; // Open file & calculate size
         FILE *inFile = fopen(filename, "rb");
         if (!inFile) {
             perror("Failed to open input file (create test_file.txt first)");
@@ -493,8 +708,9 @@ int main(int argc, char** argv) {
         memset(&header, 0, sizeof(header));
         header.fileSize = actualFileSize; // (Original test was 1 MB)
         header.blockSize = conf.headerSize; // 256
-        header.blastSize = DEFAULT_BLAST_SIZE; // M records per blast
-        strcpy(header.filename, "test_file.txt");
+        header.blastSize = conf.blastSize; // M records per blast (the Receiver may lower it)
+        const char *baseName = strrchr(filename, '/'); // Name (without folders)
+        snprintf(header.filename, sizeof(header.filename), "%s", baseName ? baseName + 1 : filename);
 
         if (header.blockSize <= 0 || header.blockSize > MAX_RECORD_SIZE || header.fileSize <= 0) {
             fprintf(stderr, "Invalid block size (%d, max %d) or empty file.\n", header.blockSize, MAX_RECORD_SIZE);
@@ -504,16 +720,16 @@ int main(int argc, char** argv) {
         }
 
         // Phase 1: send FILE_HDR until FILE_HDR_ACK
-        setRecvTimeout(sockfd, TIMEOUT_MS);
+        setRecvTimeout(sockfd, conf.timeoutMs);
         FILE_HDR_ACK ack;
         bool connected = false;
         for (int attempt = 0; attempt < MAX_TIMEOUTS && !connected; attempt++) {
-            printf("BLAST-ing FILE_HDR to receiver...\n"); // Send file to reciever
+            printf("BLAST-ing FILE_HDR to receiver...\n"); // Send file to Receiver
             sendto(sockfd, &header, sizeof(header), 0, (const struct sockaddr *)&receiver_addr, sizeof(receiver_addr));
 
             printf("Waiting for FILE_HDR_ACK...\n");
             ssize_t an = recvfrom(sockfd, &ack, sizeof(ack), 0, NULL, NULL);
-            if (an == (ssize_t)sizeof(ack)) {
+            if (an == (ssize_t)sizeof(ack) && !garbler_drop()) {
                 connected = true;
             }
         }
@@ -527,10 +743,21 @@ int main(int argc, char** argv) {
         if (ack.status == 1) {
             printf("FILE_HDR_ACK received! Phase 1 connection established.\n");
 
+            header.blastSize = ack.blastSize; // Use negotiated M
+            if (header.blastSize < MIN_BLAST_SIZE || header.blastSize > MAX_BLAST_SIZE) {
+                fprintf(stderr, "Receiver sent a bad M (%d).\n", header.blastSize);
+                fclose(inFile);
+                close(sockfd);
+                return 1;
+            }
+            printf("Agreed Blast Size (M): %d records\n", header.blastSize);
+
             // Sender Blast Buffer & Blast Loop (for Phase 2)
             int totalRecords = (header.fileSize + header.blockSize - 1) / header.blockSize;
-            char *blastBuf = malloc((size_t)header.blastSize * header.blockSize);
-            if (!blastBuf) {
+            char *blastBuf; 
+            slots[0].buf = malloc((size_t)header.blastSize * header.blockSize);
+            slots[1].buf = malloc((size_t)header.blastSize * header.blockSize);
+            if (!slots[0].buf || !slots[1].buf) {
                 perror("Sender buffer allocation failed");
                 fclose(inFile);
                 close(sockfd);
@@ -538,6 +765,13 @@ int main(int argc, char** argv) {
             }
 
             SendStats stats = {0, 0, 0, 0};
+            for (int i = 0; i < 2; i++) {
+                slots[i].blastNo = -1;
+                slots[i].isFree = true;
+            }
+            ReaderArgs rargs = { inFile, header.blockSize, header.blastSize, totalRecords };
+            pthread_t reader; 
+            pthread_create(&reader, NULL, readerThread, &rargs);
             double transferStart = nowMs();
             bool failed = false;
             int M_st = 1;
@@ -548,16 +782,32 @@ int main(int argc, char** argv) {
                 }
                 int recordsInBlast = M_fin - M_st + 1;
 
-                // Read up to M records from disk to blast buffer
-                memset(blastBuf, 0, (size_t)header.blastSize * header.blockSize);
-                fread(blastBuf, 1, (size_t)recordsInBlast * header.blockSize, inFile);
+                // Reader thread reads records in current blast from disk to blast buffer
+                int blastNo = (M_st - 1) / header.blastSize;
+                ReadSlot *slot = &slots[blastNo % 2];
+                pthread_mutex_lock(&rmx);
+                while (slot->blastNo != blastNo) {
+                    pthread_cond_wait(&rcv, &rmx);
+                }
+                pthread_mutex_unlock(&rmx);
+                blastBuf = slot->buf;
 
                 printf("Blasting records %d to %d...\n", M_st, M_fin);
                 double blastStart = nowMs();
                 long retxBefore = stats.retxPkts;
 
-                RecRange whole = { M_st, M_fin };
-                sendRanges(sockfd, &receiver_addr, blastBuf, header.blockSize, M_st, &whole, 1, false, &stats);
+                int sent = 0; // Send records that the reader has ready 
+                while (sent < recordsInBlast) {
+                    pthread_mutex_lock(&rmx);
+                    while (slot->avail <= sent) {
+                        pthread_cond_wait(&rcv, &rmx);
+                    }
+                    int ready = slot->avail;
+                    pthread_mutex_unlock(&rmx);
+                    RecRange part = { M_st + sent, M_st + ready - 1 };
+                    sendRanges(sockfd, &receiver_addr, blastBuf, header.blockSize, M_st, &part, 1, false, &stats);
+                    sent = ready;
+                }
 
                 // is blast over? -> get REC_MISS and resend missing until nothing is missing
                 int timeouts = 0;
@@ -570,6 +820,9 @@ int main(int argc, char** argv) {
                     q.M_fin = M_fin;
                     sendto(sockfd, &q, sizeof(q), 0, (const struct sockaddr *)&receiver_addr, sizeof(receiver_addr));
                     stats.isOverPkts++;
+                    if (verbose) {
+                        printf("  send IS_BLAST_OVER(%d,%d)\n", M_st, M_fin);
+                    }
 
                     REC_MISS rm;
                     bool gotReply = false;
@@ -583,7 +836,7 @@ int main(int argc, char** argv) {
                             }
                             break;
                         }
-                        if (simDrop()) {
+                        if (garbler_drop()) {
                             continue;
                         }
                         if (n < (ssize_t)offsetof(REC_MISS, missing) || rm.type != PKT_REC_MISS ||
@@ -600,6 +853,10 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (rangesOk) {
+                            if (verbose) {
+                                printf("  recv REC_MISS(%d) ", rm.M_st);
+                                printRanges(rm.missing, rm.numRanges);
+                            }
                             gotReply = true;
                         }
                     }
@@ -628,6 +885,11 @@ int main(int argc, char** argv) {
                     sendRanges(sockfd, &receiver_addr, blastBuf, header.blockSize, M_st, rm.missing, rm.numRanges, true, &stats);
                 }
 
+                pthread_mutex_lock(&rmx); // Reader thread can reuse buffer when blast is finished
+                slot->isFree = true;
+                pthread_cond_broadcast(&rcv);
+                pthread_mutex_unlock(&rmx);
+
                 if (!failed) {
                     printf("  Blast %d-%d done in %.1f ms (%d retransmit round(s), %ld retransmitted DATA_PKTs).\n",
                            M_st, M_fin, nowMs() - blastStart, rounds, stats.retxPkts - retxBefore);
@@ -642,8 +904,17 @@ int main(int argc, char** argv) {
                 printf("  Time: %.1f ms | Throughput: %.2f Mbps\n", elapsedMs, mbps);
                 printf("  DATA_PKTs sent: %ld (retransmitted: %ld) | IS_BLAST_OVER sent: %ld | timeouts: %ld\n",
                        stats.dataPkts, stats.retxPkts, stats.isOverPkts, stats.timeouts);
+                long gSeen, gDropped;
+                garbler_stats(&gSeen, &gDropped);
+                printf("Sender garbler: %ld packets arrived, %ld dropped\n", gSeen, gDropped);
             }
-            free(blastBuf);
+            pthread_mutex_lock(&rmx); // Stop reader thread
+            readerStop = true;
+            pthread_cond_broadcast(&rcv);
+            pthread_mutex_unlock(&rmx);
+            pthread_join(reader, NULL);
+            free(slots[0].buf);
+            free(slots[1].buf);
             fclose(inFile);
             close(sockfd);
             return failed ? 1 : 0;
@@ -687,8 +958,16 @@ void setupApp(char** argv, int argc, UserConfig* c) {
 	ProtocolEnd p = (*c).userType;
 	int h = (*c).headerSize;
 	if((p) == UNDEFINED)
-		c->userType = RECIEVER;
+		c->userType = Receiver;
 	if((h) == 0)
 		c->headerSize = 256;
+	if(c->ip == NULL)
+		c->ip = "127.0.0.1";
+	if(c->file == NULL)
+		c->file = "test_file.txt";
+	if(c->blastSize == 0)
+		c->blastSize = (c->userType == Receiver) ? MAX_BLAST_SIZE : DEFAULT_BLAST_SIZE;
+	if(c->timeoutMs == 0)
+		c->timeoutMs = TIMEOUT_MS;
 	return;
 }
